@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#07101f">
   <meta name="robots" content="noindex,nofollow,noarchive">
-  <meta name="portfolio-build" content="mxofocrs">
+  <meta name="portfolio-build" content="mxog216n">
   <title>VISUAL / VIDEO WORKS · 视频作品集</title>
   <meta name="description" content="视觉设计师的视频作品集">
   <style>
@@ -234,47 +234,6 @@ function renderGrid(){
   grid.querySelectorAll('.card:nth-child(-n+6)').forEach((card,index)=>card.style.setProperty('--card-index',index));
 }
 
-// Keep only the selected clip in memory. Each request is a bounded, verified MP4 range.
-async function bufferHD(url,size,signal,progress){
-  const parts=[];
-  const chunk=Math.min(384*1024,Math.max(128*1024,Math.ceil(size/24)));
-  let next=0,total=0;
-  async function worker(){
-    while(next<size){
-      const start=next,end=Math.min(size,next+chunk)-1;
-      next=end+1;
-      const index=parts.length;
-      parts.push(null);
-      for(let attempt=0;attempt<2;attempt++){
-        const request=new AbortController();
-        const abort=()=>request.abort();
-        if(signal.aborted)throw new Error('cancelled');
-        signal.addEventListener('abort',abort,{once:true});
-        const timeout=setTimeout(abort,25000);
-        try{
-          const response=await fetch(url,{headers:{Range:'bytes='+start+'-'+end},signal:request.signal});
-          if(response.status!==206 || response.headers.get('Content-Range')!=='bytes '+start+'-'+end+'/'+size){
-            abort();
-            throw new Error('invalid range');
-          }
-          const part=await response.arrayBuffer();
-          if(part.byteLength!==end-start+1)throw new Error('incomplete range');
-          parts[index]=part;
-          total+=part.byteLength;
-          if(!signal.aborted)progress(Math.floor(100*total/size));
-          break;
-        }catch(error){
-          if(signal.aborted||attempt)throw error;
-        }finally{
-          clearTimeout(timeout);
-          signal.removeEventListener('abort',abort);
-        }
-      }
-    }
-  }
-  await Promise.all(Array.from({length:4},worker));
-  return new Blob(parts,{type:'video/mp4'});
-}
 function openVideo(v,updateUrl=false){
   if(!v)return;
   if(updateUrl)history.pushState({video:v.id},'',videoUrl(v.id));
@@ -299,14 +258,10 @@ function openVideo(v,updateUrl=false){
     const tap=document.createElement('button');
     tap.type='button';tap.className='btn small';tap.textContent='点击播放';
     const local=location.protocol==='file:';
-    let timer,version=0,isHD,resume=0,blocked=false,buffer,blobUrl;
+    let timer,version=0,isHD,resume=0,blocked=false,direct=false;
     function cleanup(){
       version++;
       clearTimeout(timer);
-      buffer?.abort();
-      buffer=null;
-      if(blobUrl)URL.revokeObjectURL(blobUrl);
-      blobUrl=null;
     }
     player.releaseStream=cleanup;
     function play(){
@@ -320,39 +275,19 @@ function openVideo(v,updateUrl=false){
         status.replaceChildren(tap);
       });
     }
-    function select(next){
+    function select(next,bypass=false){
       cleanup();
       isHD=next;
+      direct=bypass;
+      stalled=false;
       choices.forEach((btn,index)=>btn.setAttribute('aria-pressed',String((index===1)===isHD)));
       resume=player.ended?0:player.currentTime || resume;
       player.onloadedmetadata=()=>{
         if(resume>0 && resume<player.duration)player.currentTime=resume;
         resume=0;
       };
-      if(isHD && !local && v.hdBytes && typeof AbortController!=='undefined' && typeof fetch==='function'){
-        const current=version;
-        buffer=new AbortController();
-        player.pause();
-        player.removeAttribute('src');
-        player.load();
-        const progress=percent=>{status.textContent='高清缓冲中 '+percent+'% · 想早点看，可切换到流畅'};
-        progress(0);
-        bufferHD(media(v,'video'),v.hdBytes,buffer.signal,progress).then(blob=>{
-          if(version!==current)return;
-          buffer=null;
-          blobUrl=URL.createObjectURL(blob);
-          player.src=blobUrl;
-          play();
-        }).catch(()=>{
-          if(version!==current)return;
-          buffer?.abort();
-          buffer=null;
-          player.src=media(v,'video');
-          play();
-        });
-        return;
-      }
-      player.src=isHD?media(v,'video'):asset('./media/mobile/'+v.mobileFile+'?v=2');
+      const src=isHD?media(v,'video'):asset('./media/mobile/'+v.mobileFile+'?v=2');
+      player.src=direct?src+'&direct=1':src;
       play();
     }
     function fallback(){
@@ -360,19 +295,28 @@ function openVideo(v,updateUrl=false){
       select(false);
       return true;
     }
+    let stalled=false;
     function waiting(){
       clearTimeout(timer);
-      if(blocked||buffer)return;
+      if(blocked)return;
+      if(isHD && player.currentTime>0 && !player.seeking){
+        if(stalled && fallback())return;
+        stalled=true;
+      }
       status.textContent='视频加载中…';
       timer=setTimeout(()=>{if(!fallback())status.replaceChildren('正在缓冲，网络较慢。',retry)},isHD?5000:8000);
     }
-    function ready(){clearTimeout(timer);if(!blocked&&!buffer)status.replaceChildren()}
+    function ready(){clearTimeout(timer);if(!blocked)status.replaceChildren()}
     choices.forEach((btn,index)=>btn.onclick=()=>{if((index===1)!==isHD)select(index===1)});
     tap.onclick=play;
     player.onwaiting=waiting;
     player.onplaying=()=>{blocked=false;ready()};
     player.oncanplay=ready;
-    player.onerror=()=>{if(fallback())return;ready();status.replaceChildren('加载失败，请重试或切换清晰度。',retry)};
+    player.onerror=()=>{
+      if(fallback())return;
+      if(!local&&!direct&&navigator.serviceWorker?.controller){select(isHD,true);return}
+      ready();status.replaceChildren('加载失败，请重试或切换清晰度。',retry);
+    };
     retry.onclick=()=>select(isHD);
     select(local||hdLink||!v.mobileFile);
     if(v.hasCover)player.poster=tile(v);
@@ -399,9 +343,7 @@ renderHome();
 const initialId=new URL(location.href).searchParams.get('v');if(initialId)openVideo(site.videos.find(v=>v.id===initialId),false);
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(()=>{});
-  }, {once:true});
+  navigator.serviceWorker.register('./sw.js').catch(()=>{});
 }
 
   })();</script>
